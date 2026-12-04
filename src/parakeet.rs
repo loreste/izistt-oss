@@ -160,9 +160,10 @@ struct Convolution {
 impl Convolution {
     fn new(vb: VarBuilder) -> candle_core::Result<Self> {
         let n = vb.pp("norm");
-        let g = |k| n.get(D_MODEL, k);
+        let g = |k| n.get(D_MODEL, k)?.to_dtype(DType::F32); // fold in f32, then store as the encoder's dtype
         let scale = (g("weight")? / (g("running_var")? + 1e-5)?.sqrt()?)?;
-        let shift = (g("bias")? - (g("running_mean")? * &scale)?)?;
+        let shift = (g("bias")? - (g("running_mean")? * &scale)?)?.to_dtype(vb.dtype())?;
+        let scale = scale.to_dtype(vb.dtype())?;
         Ok(Self {
             pw1: pointwise(vb.pp("pointwise_conv1"), D_MODEL, 2 * D_MODEL)?,
             depthwise: vb.get((D_MODEL, 1, 9), "depthwise_conv.weight")?,
@@ -257,7 +258,7 @@ impl Encoder {
         }
         let (b, c, t, f) = x.dims4()?;
         let mut x = self.proj.forward(&x.transpose(1, 2)?.reshape((b, t, c * f))?)?;
-        let pos = positions(t, x.device())?;
+        let pos = positions(t, x.device())?.to_dtype(x.dtype())?;
         for blk in &self.blocks {
             x = blk.forward(&x, &pos)?;
         }
@@ -313,9 +314,13 @@ pub struct Parakeet {
 impl Parakeet {
     pub fn load(dir: &Path, dev: &Device) -> Result<Self> {
         let weights = dir.join("model.safetensors");
-        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], DType::F32, dev) }.with_context(|| format!("loading {}", weights.display()))?;
+        let load = |dtype| unsafe { VarBuilder::from_mmaped_safetensors(&[&weights], dtype, dev) }.with_context(|| format!("loading {}", weights.display()));
+        let vb = load(DType::F32)?;
+        // The encoder is nearly all the compute: half precision on a GPU (half the memory, about
+        // twice as fast); the CPU has no fast f16 kernels.
+        let half = if dev.is_cpu() { DType::F32 } else { DType::F16 };
         Ok(Self {
-            encoder: Encoder::new(vb.pp("encoder"))?,
+            encoder: Encoder::new(load(half)?.pp("encoder"))?,
             enc_proj: linear(D_MODEL, PRED, vb.pp("encoder_projector"))?,
             predictor: Predictor::new(vb.pp("decoder"))?,
             joint: linear(PRED, BLANK as usize + 1 + DURATIONS, vb.pp("joint.head"))?,
@@ -336,11 +341,12 @@ impl Parakeet {
     fn encode_features(&self, f: Vec<f32>) -> Result<Tensor> {
         ensure!(!f.is_empty(), "audio too short");
         let n = f.len() / N_MELS;
-        Ok(self.encoder.forward(&Tensor::from_vec(f, (1, n, N_MELS), &self.dev)?)?.squeeze(0)?)
+        let x = Tensor::from_vec(f, (1, n, N_MELS), &self.dev)?.to_dtype(self.encoder.proj.weight().dtype())?;
+        Ok(self.encoder.forward(&x)?.to_dtype(DType::F32)?.squeeze(0)?)
     }
 
-    /// Greedy token-and-duration decoding.
-    fn decode(&self, enc: &Tensor) -> Result<Vec<u32>> {
+    /// Greedy token-and-duration decoding: (token, encoder step, steps it lasts).
+    fn decode(&self, enc: &Tensor) -> Result<Vec<(u32, usize, usize)>> {
         let enc = self.enc_proj.forward(enc)?;
         let t = enc.dim(0)?;
         let zero = Tensor::zeros((1, PRED), DType::F32, &self.dev)?;
@@ -352,7 +358,7 @@ impl Parakeet {
             let argmax = |s: &[f32]| s.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             let (tok, mut dur) = (argmax(&logits[..=BLANK as usize]) as u32, argmax(&logits[BLANK as usize + 1..]));
             if tok != BLANK {
-                out.push(tok);
+                out.push((tok, i, dur));
                 g = self.predictor.step(tok, &mut state)?;
                 symbols += 1;
             }
@@ -367,15 +373,34 @@ impl Parakeet {
         Ok(out)
     }
 
-    pub fn detokenize(&self, ids: &[u32]) -> String {
-        ids.iter().map(|&i| self.pieces[i as usize].as_str()).collect::<String>().replace('▁', " ").trim().to_string()
+    /// Groups decoded tokens into words, timed in seconds from the start of the audio, given
+    /// that the tokens' segment starts `offset` samples in.
+    fn words(&self, toks: &[(u32, usize, usize)], offset: usize, out: &mut Vec<Word>) {
+        let sec = |step: usize| offset as f32 / SAMPLE_RATE as f32 + step as f32 * STEP_SECONDS;
+        let first = out.len();
+        for &(id, step, dur) in toks {
+            let piece = &self.pieces[id as usize];
+            let end = sec(step + dur.max(1));
+            match (piece.strip_prefix('▁'), out[first..].last_mut()) {
+                _ if piece.is_empty() => {}
+                (None, Some(w)) => {
+                    w.text += piece;
+                    w.end = end;
+                }
+                (p, _) => out.push(Word { text: p.unwrap_or(piece).to_string(), start: sec(step), end }),
+            }
+        }
     }
 
-    /// Text, and (language, probability) when a language-ID head is loaded. Any length: long
-    /// audio is cut at pauses (see `segments`).
-    pub fn transcribe(&self, pcm: &[f32]) -> Result<(String, Option<(&'static str, f32)>)> {
-        let (mut out, mut sum, mut steps) = (vec![], None::<Tensor>, 0);
-        for s in segments(pcm).into_iter().filter(|s| s.len() >= 2 * HOP) {
+    /// Text with word times, and (language, probability) when a language-ID head is loaded.
+    /// Any length: long audio is cut at pauses (see `segments`).
+    pub fn transcribe(&self, pcm: &[f32]) -> Result<Transcript> {
+        let (mut words, mut sum, mut steps, mut offset) = (vec![], None::<Tensor>, 0, 0);
+        for s in segments(pcm) {
+            offset += s.len();
+            if s.len() < 2 * HOP {
+                continue;
+            }
             let enc = self.encode(s)?;
             steps += enc.dim(0)?;
             let total = enc.sum(0)?;
@@ -383,8 +408,9 @@ impl Parakeet {
                 Some(prev) => (prev + total)?,
                 None => total,
             });
-            out.push(self.detokenize(&self.decode(&enc)?));
+            self.words(&self.decode(&enc)?, offset - s.len(), &mut words);
         }
+        words.retain(|w| !w.text.is_empty());
         let lang = match (&self.lid, sum) {
             (Some(lid), Some(sum)) => {
                 let p: Vec<f32> = ops::softmax_last_dim(&lid.forward(&(sum / steps as f64)?.unsqueeze(0)?)?)?.squeeze(0)?.to_vec1()?;
@@ -393,7 +419,36 @@ impl Parakeet {
             }
             _ => None,
         };
-        Ok((out.join(" ").trim().to_string(), lang))
+        let text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        Ok(Transcript { text, words, language: lang })
+    }
+}
+
+const STEP_SECONDS: f32 = 8.0 * HOP as f32 / SAMPLE_RATE as f32; // one encoder step, 80 ms
+
+pub struct Word {
+    pub text: String,
+    pub start: f32, // seconds
+    pub end: f32,
+}
+
+pub struct Transcript {
+    pub text: String,
+    pub words: Vec<Word>,
+    pub language: Option<(&'static str, f32)>,
+}
+
+impl Transcript {
+    /// JSON with times shifted by `offset` seconds.
+    pub fn json(&self, offset: f32) -> serde_json::Value {
+        let r = |x: f32| ((x + offset) as f64 * 100.0).round() / 100.0;
+        let (lang, p) = self.language.unwrap_or(("?", 0.0));
+        serde_json::json!({
+            "text": self.text,
+            "language": lang,
+            "language_confidence": (p as f64 * 100.0).round() / 100.0,
+            "words": self.words.iter().map(|w| serde_json::json!({"word": w.text, "start": r(w.start), "end": r(w.end)})).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -426,8 +481,8 @@ pub fn eval(dir: &Path, manifest: &str, every: usize) -> Result<()> {
     for line in text.lines().step_by(every.max(1)) {
         let mut p = line.splitn(3, '\t');
         let (Some(path), Some(lang), Some(want)) = (p.next(), p.next(), p.next()) else { continue };
-        let (hyp, detected) = m.transcribe(&crate::audio::load(Path::new(path))?)?;
-        let (hyp, want) = (text::normalise(&hyp), text::normalise(want));
+        let t = m.transcribe(&crate::audio::load(Path::new(path))?)?;
+        let (hyp, want, detected) = (text::normalise(&t.text), text::normalise(want), t.language);
         let e = by_lang.entry(lang.to_string()).or_default();
         e[5] += detected.is_some_and(|(l, _)| l == lang) as usize;
         let (h, w): (Vec<char>, Vec<char>) = (hyp.chars().collect(), want.chars().collect());
@@ -446,14 +501,20 @@ pub fn eval(dir: &Path, manifest: &str, every: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn transcribe(dir: &Path, files: &[&str]) -> Result<()> {
+pub fn transcribe(dir: &Path, files: &[&str], json: bool) -> Result<()> {
     let m = Parakeet::load(dir, &crate::train::device())?;
     for f in files {
         let pcm = crate::audio::load(Path::new(f))?;
         let t0 = std::time::Instant::now();
-        let (text, lang) = m.transcribe(&pcm)?;
-        let (lang, p) = lang.unwrap_or(("?", 0.0));
-        println!("{f}\t{lang}\t{p:.2}\t{text}");
+        let t = m.transcribe(&pcm)?;
+        if json {
+            let mut j = t.json(0.0);
+            j["path"] = (*f).into();
+            println!("{j}");
+        } else {
+            let (lang, p) = t.language.unwrap_or(("?", 0.0));
+            println!("{f}\t{lang}\t{p:.2}\t{}", t.text);
+        }
         let secs = pcm.len() as f64 / SAMPLE_RATE as f64;
         eprintln!("[{secs:.1} s audio in {:.2} s]", t0.elapsed().as_secs_f64());
     }
@@ -466,18 +527,20 @@ const PRE_ROLL: usize = 10; // quiet frames kept before speech starts
 const MIN_VOICED: usize = 5; // shorter blips (clicks, coughs) are dropped
 
 /// Cuts live audio into utterances at pauses. A frame is speech when it is well above the noise
-/// floor, which follows the quietest recent frames (instantly down, slowly up).
+/// floor, which follows the quietest recent frames (instantly down, slowly up). Utterances come
+/// with the sample they start at, counted from the start of the stream.
 #[derive(Default)]
-struct Endpointer {
+pub struct Endpointer {
     buf: Vec<f32>,
     partial: Vec<f32>,
+    pos: usize, // samples moved from `partial` into frames so far
     floor: f32,
     voiced: usize,
     quiet: usize,
 }
 
 impl Endpointer {
-    fn push(&mut self, pcm: &[f32]) -> Vec<Vec<f32>> {
+    pub fn push(&mut self, pcm: &[f32]) -> Vec<(usize, Vec<f32>)> {
         self.partial.extend_from_slice(pcm);
         let frames: Vec<f32> = self.partial.drain(..self.partial.len() / FRAME * FRAME).collect();
         let mut out = vec![];
@@ -490,45 +553,63 @@ impl Endpointer {
                 self.quiet += 1;
             }
             self.buf.extend_from_slice(f);
+            self.pos += FRAME;
             if self.voiced == 0 {
                 let excess = self.buf.len().saturating_sub(PRE_ROLL * FRAME);
                 self.buf.drain(..excess);
             } else if self.quiet >= PAUSE {
                 out.extend(self.take());
             } else if self.buf.len() > MAX_SEGMENT {
-                let head = segments(&self.buf)[0].len();
-                out.push(self.buf.drain(..head).collect());
+                let (start, head) = (self.pos - self.buf.len(), segments(&self.buf)[0].len());
+                out.push((start, self.buf.drain(..head).collect()));
             }
         }
         out
     }
 
+    /// The utterance still open, if speech has started: for partial results.
+    pub fn pending(&self) -> Option<(usize, &[f32])> {
+        (self.voiced >= MIN_VOICED).then(|| (self.pos - self.buf.len(), &self.buf[..]))
+    }
+
     /// End of input: whatever speech is buffered.
-    fn finish(&mut self) -> Option<Vec<f32>> {
+    pub fn finish(&mut self) -> Option<(usize, Vec<f32>)> {
+        self.pos += self.partial.len();
         self.buf.append(&mut self.partial);
         self.take()
     }
 
-    fn take(&mut self) -> Option<Vec<f32>> {
+    fn take(&mut self) -> Option<(usize, Vec<f32>)> {
         let voiced = std::mem::take(&mut self.voiced);
         self.quiet = 0;
+        let start = self.pos - self.buf.len();
         let u = std::mem::take(&mut self.buf);
-        (voiced >= MIN_VOICED).then_some(u)
+        (voiced >= MIN_VOICED).then_some((start, u))
     }
 }
 
-/// Live: 16 kHz mono s16le PCM on stdin; prints `language<TAB>p<TAB>text` per utterance, as soon
-/// as its speaker pauses. Recognition runs on its own thread so input is never held up.
+/// Little-endian 16-bit PCM to samples, leaving a trailing odd byte in `bytes`.
+pub fn s16le(bytes: &mut Vec<u8>) -> Vec<f32> {
+    let whole = bytes.len() / 2 * 2;
+    let out = bytes[..whole].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+    bytes.drain(..whole);
+    out
+}
+
+/// Live: 16 kHz mono s16le PCM on stdin; prints `start<TAB>end<TAB>language<TAB>p<TAB>text` per
+/// utterance (seconds from the start), as soon as its speaker pauses. Recognition runs on its own
+/// thread so input is never held up.
 pub fn stream(dir: &Path) -> Result<()> {
     use std::io::Read;
     let m = Parakeet::load(dir, &crate::train::device())?;
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<f32>)>();
     let worker = std::thread::spawn(move || -> Result<()> {
-        for u in rx {
-            let (text, lang) = m.transcribe(&u)?;
-            let (lang, p) = lang.unwrap_or(("?", 0.0));
-            if !text.is_empty() {
-                println!("{lang}\t{p:.2}\t{text}");
+        for (start, u) in rx {
+            let t = m.transcribe(&u)?;
+            let (lang, p) = t.language.unwrap_or(("?", 0.0));
+            let (start, end) = (start as f32 / SAMPLE_RATE as f32, (start + u.len()) as f32 / SAMPLE_RATE as f32);
+            if !t.text.is_empty() {
+                println!("{start:.2}\t{end:.2}\t{lang}\t{p:.2}\t{}", t.text);
             }
         }
         Ok(())
@@ -538,8 +619,7 @@ pub fn stream(dir: &Path) -> Result<()> {
     loop {
         let n = stdin.read(&mut buf)?;
         bytes.extend_from_slice(&buf[..n]);
-        let pcm: Vec<f32> = bytes.drain(..bytes.len() / 2 * 2).collect::<Vec<u8>>().chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-        let mut utts = ep.push(&pcm);
+        let mut utts = ep.push(&s16le(&mut bytes));
         if n == 0 {
             utts.extend(ep.finish());
         }
@@ -586,10 +666,13 @@ mod tests {
         // Fed in uneven pieces, as stdin delivers it.
         let utts: Vec<_> = audio.chunks(1234).flat_map(|c| ep.push(c)).collect();
         assert_eq!(utts.len(), 1, "the click is dropped and the last utterance is still open");
-        let len = utts[0].len() as f32 / SAMPLE_RATE as f32;
+        let len = utts[0].1.len() as f32 / SAMPLE_RATE as f32;
         assert!((1.85..2.0).contains(&len), "pre-roll + tone + pause, got {len} s");
-        let last = ep.finish().expect("final utterance");
+        assert!(utts[0].0.abs_diff(sec(0.7)) <= FRAME, "starts 300 ms before the tone: {}", utts[0].0);
+        assert!(ep.pending().is_some_and(|(start, _)| start.abs_diff(sec(3.76)) <= FRAME));
+        let (start, last) = ep.finish().expect("final utterance");
         assert!(last.len() >= sec(1.5) && last.len() < sec(2.1));
+        assert_eq!(start + last.len(), audio.len(), "times line up with the input");
         assert!(ep.finish().is_none());
     }
 
@@ -616,7 +699,7 @@ mod tests {
         let long: Vec<f32> = pcm.iter().cycle().take(75 * SAMPLE_RATE).copied().collect();
         let segs = segments(&long);
         assert!(segs.len() == 3 && segs.iter().all(|s| s.len() <= MAX_SEGMENT) && segs.iter().map(|s| s.len()).sum::<usize>() == long.len());
-        println!("features ok, encoder max diff {d}: {}", m.transcribe(&pcm)?.0);
+        println!("features ok, encoder max diff {d}: {}", m.transcribe(&pcm)?.text);
         Ok(())
     }
 }

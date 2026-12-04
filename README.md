@@ -48,11 +48,11 @@ Training data is open (CC BY, or MIT-style for CMU):
 | Spanish (Spain / Latin America) | Multilingual LibriSpeech + FLEURS es_419 | ~925 |
 | French | Multilingual LibriSpeech + FLEURS fr_fr | ~1085 |
 | Haitian Creole (read) | CMU LTI Haitian Creole speech databases I and II, plus its synthesis recordings | ~20 |
-| Haitian Creole (broadcast) | Radio Haïti-Inter (sample-1), segments with ASR confidence ≥ 0.9 | ~45 |
+| Haitian Creole (broadcast) | Radio Haïti-Inter (sample-1), segments with ASR confidence ≥ 0.9; **non-commercial only, see below** | ~45 |
 
 Haitian Creole is added by fine-tuning the three-language model (see *Adding Haitian Creole* below). Its dev set is CMU speakers held out of training, with human transcripts. The Radio Haïti-Inter transcripts were produced by ASR, so its test score is only a rough guide.
 
-Data credits: Haitian Creole speech data © 2010 Language Technologies Institute, Carnegie Mellon University (CMU LTI Haitian Creole Data licence, DIPLOMAT project); used as-is apart from segmentation and text normalisation. Radio Haïti-Inter (sample-1) © 2026 Université d'Orléans & Université Grenoble Alpes (ANR project CREAM), CC BY 4.0, doi:10.5281/zenodo.17818122.
+Data credits: Haitian Creole speech data © 2010 Language Technologies Institute, Carnegie Mellon University (CMU LTI Haitian Creole Data licence, DIPLOMAT project); used as-is apart from segmentation and text normalisation. Radio Haïti-Inter (sample-1): annotations by Université d'Orléans & Université Grenoble Alpes (ANR project CREAM), doi:10.5281/zenodo.17818122. Its paper (LREC 2026) states that the recordings are licensed CC BY-NC-SA 4.0 by Duke University and the annotations under the same licence, although Zenodo shows CC BY 4.0. Treat it as non-commercial: `finetune/parakeet_ht.py` leaves it out of training, so the Parakeet model can be used commercially.
 
 Transcripts that contain digits are skipped, because a character model can't learn how numbers are spoken.
 

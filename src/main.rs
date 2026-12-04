@@ -4,6 +4,7 @@ mod data;
 mod lm;
 mod model;
 mod parakeet;
+mod server;
 mod stream;
 mod text;
 mod train;
@@ -18,10 +19,12 @@ const USAGE: &str = "usage:
   izistt eval <model_dir> <prefix> [--batch-frames 5000] [--lm-weight A] [--bonus B]
       (Parakeet model_dir: izistt eval <model_dir> <manifest.tsv> [--every N], every N-th line)
   izistt transcribe <model_dir> <audio>... [--lm-weight A] [--bonus B]   prints path, language, confidence, text
-      (a model_dir holding Parakeet's model.safetensors + tokenizer.json: language is ? without lid.safetensors)
+      (a model_dir holding Parakeet's model.safetensors + tokenizer.json: language is ? without lid.safetensors;
+       --format json adds word times)
   izistt stream <model_dir>                        live: 16 kHz mono s16le PCM on stdin, e.g.
       ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le - | izistt stream model
-      (Parakeet model_dir: one line per utterance, language<TAB>p<TAB>text, after each pause)";
+      (Parakeet model_dir: one line per utterance, start<TAB>end<TAB>language<TAB>p<TAB>text, after each pause)
+  izistt serve <parakeet_model_dir> [--listen 127.0.0.1:8080]   HTTP + WebSocket API (see src/server.rs)";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,10 +55,11 @@ fn main() -> Result<()> {
         ["lm", prefix, dir] => lm::build(prefix, Path::new(dir)),
         ["eval", dir, manifest] if Path::new(dir).join("tokenizer.json").exists() => parakeet::eval(Path::new(dir), manifest, flag("every", "1")? as usize),
         ["eval", dir, prefix] => train::eval(Path::new(dir), prefix, batch_frames, &decoder(dir)?),
-        ["transcribe", dir, files @ ..] if !files.is_empty() && Path::new(dir).join("tokenizer.json").exists() => parakeet::transcribe(Path::new(dir), files),
+        ["transcribe", dir, files @ ..] if !files.is_empty() && Path::new(dir).join("tokenizer.json").exists() => parakeet::transcribe(Path::new(dir), files, flags.iter().any(|(k, v)| *k == "format" && v.as_str() == "json")),
         ["transcribe", dir, files @ ..] if !files.is_empty() => train::transcribe(Path::new(dir), files, &decoder(dir)?),
         ["stream", dir] if Path::new(dir).join("tokenizer.json").exists() => parakeet::stream(Path::new(dir)),
         ["stream", dir] => train::stream(Path::new(dir)),
+        ["serve", dir] => server::serve(Path::new(dir), flags.iter().find(|(k, _)| *k == "listen").map_or("127.0.0.1:8080", |(_, v)| v.as_str())),
         _ => bail!("{USAGE}"),
     }
 }

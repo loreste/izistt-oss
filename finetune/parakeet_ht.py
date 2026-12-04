@@ -5,8 +5,14 @@ then fit a language-ID head on its encoder. Needs a CUDA GPU, torch, and transfo
     python3 parakeet_ht.py <root> <base_model_dir> <out_dir> [epochs]
 
 <root> holds manifests/{train,dev,replay,dev_main}.manifest (audio_path<TAB>lang<TAB>text, from
-ht.sh and data.sh; paths relative to <root>, or absolute). <out_dir> gets the same files as the
-base model (model.safetensors, tokenizer.json, ...) plus lid.safetensors, ready for `izistt`.
+ht.sh and data.sh; paths relative to <root>, or absolute), plus any manifests/ht_*.manifest with
+more Creole training data. <out_dir> gets the same files as the base model (model.safetensors,
+tokenizer.json, ...) plus lid.safetensors, ready for `izistt`.
+
+- Radio Haiti-Inter clips (paths containing /radio/) are not trained on: the recordings are
+  CC BY-NC-SA 4.0 (Duke University), so a model trained on them can't be used commercially.
+- Training audio is augmented: other speakers or white noise mixed in, and phone-band audio.
+- GPU memory is capped (GPU_FRACTION) so the job can share a GPU with other work.
 
 - Creole transcripts are put in sentence case, since CMU has some all-caps lines and the radio
   data is lowercase without punctuation; the model otherwise writes cased, punctuated text.
@@ -25,10 +31,11 @@ from transformers import AutoProcessor, ParakeetForTDT
 ROOT, BASE, OUT = sys.argv[1:4]
 EPOCHS = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 LR, WARMUP = 5e-5, 500
-BATCH_SECONDS = 240  # padded audio per batch
+GPU_FRACTION = float(os.environ.get("GPU_FRACTION", "0.3"))  # of the GPU's memory this job may use
+BATCH_SECONDS = 240 * GPU_FRACTION  # padded audio per batch
 # The TDT loss holds batch x encoder steps x (tokens + 1) x vocab logits several times over,
 # so training batches are also capped on steps x tokens; ~300k cells fit in 96 GB.
-BATCH_CELLS = 300_000
+BATCH_CELLS = int(300_000 * GPU_FRACTION)
 MAX_TOKENS_PER_SECOND = 10  # more means a transcript that doesn't match its audio
 LANGS = ["en", "es", "fr", "ht"]
 CHARS = set(" 'abcdefghijklmnopqrstuvwxyzàâäæçéèêëîïôöœùûüÿñáíóúò")
@@ -72,6 +79,35 @@ def edits(a, b):
     return d[-1]
 
 
+def power(x):
+    return float(np.mean(x * x)) + 1e-10
+
+
+def phone(a):
+    """Telephone channel: 300-3400 Hz band, 8-bit mu-law."""
+    f = np.fft.rfft(a)
+    hz = np.fft.rfftfreq(len(a), 1 / 16000)
+    a = np.fft.irfft(f * ((hz >= 300) & (hz <= 3400)), len(a)).astype(np.float32)
+    a = a / max(1e-6, float(np.abs(a).max()))
+    y = np.sign(a) * np.log1p(255 * np.abs(a)) / np.log(256)
+    y = np.round(y * 127) / 127
+    return (np.sign(y) * np.expm1(np.abs(y) * np.log(256)) / 255).astype(np.float32)
+
+
+def augment(a, pool):
+    """Random noise and channel, so the model holds up off clean recordings."""
+    r = random.random()
+    if r < 0.3:  # 1-3 other speakers, 0-20 dB below
+        noise = sum(np.resize(random.choice(pool), len(a)) for _ in range(random.randint(1, 3)))
+        a = a + noise * np.sqrt(power(a) / power(noise) / 10 ** (random.uniform(0, 20) / 10))
+    elif r < 0.45:  # white noise, 5-30 dB below
+        noise = np.random.standard_normal(len(a)).astype(np.float32)
+        a = a + noise * np.sqrt(power(a) / power(noise) / 10 ** (random.uniform(5, 30) / 10))
+    if random.random() < 0.2:
+        a = phone(a)
+    return (a / max(1.0, float(np.abs(a).max()))).astype(np.float32)
+
+
 def batches(items, seconds=BATCH_SECONDS, tokens=None):
     """Length-sorted batches of indices whose padded duration stays under `seconds` and, given
     per-item token counts, whose padded steps x tokens stays under BATCH_CELLS."""
@@ -113,10 +149,14 @@ def score(rows, audio):
 
 
 log("decoding audio")
-train_ht, replay, dev = read("train"), read("replay"), read("dev") + read("dev_main")
+extra = sorted(f[:-9] for f in os.listdir(f"{ROOT}/manifests") if f.startswith("ht_") and f.endswith(".manifest"))
+train_ht = [r for r in read("train") if "/radio/" not in r[0]] + [r for name in extra for r in read(name)]
+replay, dev = read("replay"), read("dev") + read("dev_main")
+log(f"Creole training manifests: train (without radio) + {extra}")
 with Pool(min(64, os.cpu_count())) as pool:
     a_ht, a_replay, a_dev = (pool.map(decode, [r[0] for r in rows], chunksize=64) for rows in (train_ht, replay, dev))
 log(f"{len(a_ht)} Creole, {len(a_replay)} replay, {len(a_dev)} dev utterances")
+torch.cuda.set_per_process_memory_fraction(GPU_FRACTION)
 proc = AutoProcessor.from_pretrained(BASE)
 model = ParakeetForTDT.from_pretrained(BASE, use_kernels=False).cuda()
 
@@ -136,6 +176,7 @@ keep = [i for i, (a, _) in enumerate(items) if n_tok[i] <= MAX_TOKENS_PER_SECOND
 log(f"dropped {len(items) - len(keep)} utterances with more than {MAX_TOKENS_PER_SECOND} tokens per second")
 items, n_tok = [items[i] for i in keep], [n_tok[i] for i in keep]
 plan = batches(items, tokens=n_tok)
+noise_pool = [a for a, _ in items]
 log(f"{len(plan)} batches per epoch, largest {max(len(b) for b in plan)} utterances")
 steps = EPOCHS * len(plan)
 opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=1e-3)
@@ -146,7 +187,7 @@ for epoch in range(EPOCHS):
     random.shuffle(plan)
     t0, total = time.time(), 0.0
     for n, b in enumerate(plan):
-        inp = proc([items[i][0] for i in b], text=[items[i][1] for i in b], sampling_rate=16000, return_tensors="pt").to("cuda")
+        inp = proc([augment(items[i][0], noise_pool) for i in b], text=[items[i][1] for i in b], sampling_rate=16000, return_tensors="pt").to("cuda")
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = model(**inp).loss
         if not torch.isfinite(loss):

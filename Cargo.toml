@@ -12,6 +12,8 @@ candle-nn = "0.11"
 half = "2.7.1"
 rustfft = "6.4.1"
 serde_json = "1.0.154"
+tiny_http = "0.12.0"
+tungstenite = "0.30.0"
 
 [features]
 metal = ["candle-core/metal", "candle-nn/metal"]
