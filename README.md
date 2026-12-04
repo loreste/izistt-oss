@@ -32,6 +32,15 @@ ffmpeg -loglevel quiet -f avfoundation -i :0 -ac 1 -ar 16000 -f s16le - | izistt
 
 `stream` cuts live audio at pauses (600 ms below the running noise floor; utterances over 30 s are split at their quietest point) and prints `language<TAB>p<TAB>text` for each utterance, typically under a second after the speaker stops. Recognition runs on its own thread, so input is never held up.
 
+`izistt transcribe parakeet-ht clip.wav --format json` adds word times (seconds). `izistt serve parakeet-ht --listen 0.0.0.0:8080` runs an API:
+
+- `POST /v1/listen` with an audio file (any format ffmpeg reads) as the body returns `{"text", "language", "language_confidence", "words": [{"word", "start", "end"}], "duration"}`.
+- `GET /v1/listen` as a WebSocket takes binary frames of 16 kHz mono 16-bit little-endian PCM. It sends `{"type": "partial"}` results for the sentence in progress (about once a second, less often if the machine can't keep up) and `{"type": "final"}` when the speaker pauses, each with `start`/`end` from the start of the stream. Send `{"type": "CloseStream"}` to flush the last sentence.
+- `GET /health` returns `ok`.
+
+On a GPU the encoder runs in half precision (same accuracy, half the memory). Requests share one model and run one at a time.
+
+
 To rebuild `parakeet-ht`: download the base model (`model.safetensors`, `tokenizer.json` and the `*_config.json` files from the Hugging Face page above), build the Creole manifests with `ht.sh`, then on a CUDA GPU run `finetune/parakeet_ht.py <root> <base_dir> <out_dir> 4` (torch and transformers ≥ 5.6; ~40 min per epoch on one 96 GB GPU). It trains on Creole plus en/es/fr replay labelled by the base model, keeps the epoch with the best mean WER, and fits `lid.safetensors`.
 
 Model credit: Parakeet TDT 0.6B v3 © NVIDIA, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The fine-tuned weights are a modified version of it.
